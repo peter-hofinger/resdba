@@ -1,0 +1,7 @@
+# The six ResDBA method hyperparameters.
+c_reproj: 3.0        # shared Cauchy cutoff for reprojection and depth anchor
+sigma_anchor: 0.04   # log-depth anchor scale
+sigma_smooth: 0.005  # log-depth smoothness scale
+sigma_image: 0.05    # RGB edge-weight scale for colors in [0, 1]^3
+snap_radius: 7       # Stage-3 window radius (15 x 15 window)
+snap_tau: 0.05       # Stage-3 threshold on the 3 x 3 log-depth range

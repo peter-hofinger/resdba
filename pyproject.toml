@@ -1,0 +1,62 @@
+[project]
+name = "resdba"
+version = "0.1.0"
+description = "Residual Dense Bundle Adjustment for feed-forward 3D reconstruction"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "pyyaml>=6.0",
+    "torch>=2.4",
+    "torchvision>=0.19",
+    "transformers>=5.0",
+]
+
+[project.optional-dependencies]
+eval = [
+    "romav2 @ git+https://github.com/Parskatt/RoMaV2@95c9968145c8906b7b59383258e9f73b02853d89",
+]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.14",
+]
+
+[dependency-groups]
+# Makes a plain `uv run pytest` / `uv run ruff` work in a fresh clone.
+dev = ["resdba[dev]"]
+
+[build-system]
+requires = ["uv_build>=0.9,<1"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-root = ""
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+    "COM812",  # conflicts with the formatter
+    "CPY001",  # no license or copyright notice has been chosen yet
+    "D203",    # incompatible with D211
+    "D213",    # incompatible with D212
+]
+
+[tool.ruff.lint.pylint]
+max-args = 10  # refine() and the solver kernels take the full problem explicitly
+
+[tool.ruff.lint.per-file-ignores]
+# Heavy, optional model packages are imported only when a model is actually run.
+"resdba/matches.py" = ["PLC0415"]
+"resdba/priors.py" = ["PLC0415"]
+# CLI entry point: not a package, and prints its summary.
+"scripts/*" = ["INP001", "T201"]
+# Pytest idiom: bare asserts, literal thresholds, self-describing test names.
+"tests/*" = ["D100", "D101", "D102", "D103", "D107", "INP001", "PLR2004", "S101"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-markers --strict-config"
+filterwarnings = ["error"]
