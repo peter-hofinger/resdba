@@ -1,4 +1,4 @@
-"""Pinhole cameras, SE(3), projection, lifting and covisibility.
+"""Pinhole cameras, SE(3), projection and lifting.
 
 Conventions: OpenCV camera frame (+x right, +y down, +z forward), integer pixel
 centers, ``world_to_cam`` poses and camera z-depth.
@@ -7,7 +7,6 @@ centers, ``world_to_cam`` poses and camera z-depth.
 from dataclasses import dataclass
 
 import torch
-from torch.nn import functional
 
 Z_MIN = 1e-3
 ROTATION_TOL = 1e-4
@@ -118,18 +117,6 @@ def denormalize_pixels(grid: torch.Tensor, height: int, width: int) -> torch.Ten
     return (grid + 1) / 2 * grid.new_tensor([width, height]) - 0.5
 
 
-def sample_bilinear(maps: torch.Tensor, grid: torch.Tensor) -> torch.Tensor:
-    """Sample maps ``(C, H, W)`` at normalized points ``(N, 2)``, giving ``(C, N)``."""
-    samples = functional.grid_sample(
-        maps[None],
-        grid[None, None].to(maps.dtype),
-        mode="bilinear",
-        padding_mode="border",
-        align_corners=False,
-    )
-    return samples[0, :, 0]
-
-
 def lift(k: torch.Tensor, depth: torch.Tensor, uv: torch.Tensor) -> torch.Tensor:
     """Camera-frame points ``(..., 3)`` from z-depth ``(...)`` at pixels ``(..., 2)``."""
     homogeneous = torch.cat((uv, torch.ones_like(uv[..., :1])), dim=-1)
@@ -141,37 +128,3 @@ def project(k: torch.Tensor, points: torch.Tensor) -> torch.Tensor:
     """Pixels ``(..., 2)`` of camera-frame points, with z floored at ``Z_MIN``."""
     normalized = points[..., :2] / points[..., 2:].clamp_min(Z_MIN)
     return (k[..., :2, :2] @ normalized[..., None])[..., 0] + k[..., :2, 2]
-
-
-def covisibility(depth: torch.Tensor, cameras: Cameras, depth_tol: float) -> torch.Tensor:
-    """Directed ``(V, V)`` fractions of view ``i`` pixels consistently seen by view ``j``."""
-    views, height, width = depth.shape
-    uv = pixel_grid(height, width, depth).reshape(-1, 2)
-    k = cameras.k.to(depth)
-    pose = cameras.world_to_cam.to(depth)
-    cam_to_world = invert_se3(pose)
-    fractions = depth.new_zeros(views, views)
-    upper = uv.new_tensor([width, height]) - PIXEL_EDGE
-    for i in range(views):
-        world = transform_points(cam_to_world[i], lift(k[i], depth[i].reshape(-1), uv))
-        for j in range(views):
-            if i == j:
-                continue
-            points = transform_points(pose[j], world)
-            target = project(k[j], points)
-            z = points[:, 2]
-            inside = (z > Z_MIN) & ((target >= -PIXEL_EDGE) & (target <= upper)).all(-1)
-            other = sample_bilinear(depth[j : j + 1], normalize_pixels(target, height, width))[0]
-            consistent = (z.clamp_min(Z_MIN).log() - other.log()).abs() < depth_tol
-            fractions[i, j] = (inside & consistent).to(depth.dtype).mean()
-    return fractions
-
-
-def covisible_pairs(
-    depth: torch.Tensor, cameras: Cameras, depth_tol: float, min_fraction: float
-) -> list[tuple[int, int]]:
-    """Directed pairs ``(i, j)`` whose covisible fraction reaches ``min_fraction``."""
-    fractions = covisibility(depth, cameras, depth_tol)
-    keep = fractions >= min_fraction
-    keep.fill_diagonal_(fill_value=False)
-    return [(i, j) for i, j in keep.nonzero().tolist()]

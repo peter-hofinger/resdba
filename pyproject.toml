@@ -49,7 +49,7 @@ max-args = 10  # refine() and the solver kernels take the full problem explicitl
 
 [tool.ruff.lint.per-file-ignores]
 # Heavy, optional model packages are imported only when a model is actually run.
-"resdba/matches.py" = ["PLC0415"]
+"resdba/roma.py" = ["PLC0415"]
 "resdba/priors.py" = ["PLC0415"]
 # CLI entry point: not a package, and prints its summary.
 "scripts/*" = ["INP001", "T201"]

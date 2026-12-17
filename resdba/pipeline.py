@@ -1,28 +1,28 @@
 """End-to-end ResDBA refinement."""
 
 from dataclasses import dataclass
-from pathlib import Path
 
 import torch
 
-from resdba.cameras import Cameras, covisible_pairs, require, require_depth
+from resdba.bundle import bundle_adjust
+from resdba.cameras import Cameras, require, require_depth
 from resdba.config import ResDBAConfig
-from resdba.dense_gn import dense_gauss_newton
 from resdba.edge_snap import snap_edges
-from resdba.matches import Matches, RoMaV2Matcher, match_views
-from resdba.priors import DepthProPredictor, prior_depths
-from resdba.schur_ba import sparse_bundle_adjust
+from resdba.graph import covisible_fractions, sparse_pairs
+from resdba.matches import Matches, consistent_matches
+from resdba.priors import fit_to_depth, load_depth_anything, relative_inverse_depth
+from resdba.roma import SceneMatcher, load_roma
 
 
 @dataclass(frozen=True)
 class ResDBAResult:
     """Refined geometry, in the dtypes and on the devices of the inputs."""
 
-    depth: torch.Tensor  # (V, H, W), after Stage 3
+    depth: torch.Tensor  # (V, H, W), after edge snapping
+    k: torch.Tensor  # (V, 3, 3), one camera if its focal length was solved
     world_to_cam: torch.Tensor  # (V, 4, 4), view 0 unchanged
-    depth_stage2: torch.Tensor  # (V, H, W), before edge snapping
-    energy_stage1: tuple[float, ...]  # initial E_1 and every accepted step
-    energy_stage2: tuple[float, ...]  # initial E_2 and every accepted step
+    depth_unsnapped: torch.Tensor  # (V, H, W), before the last edge snapping
+    energy: tuple[float, ...]  # E at the input and after every step, at its cutoff
 
 
 def refine(
@@ -35,20 +35,22 @@ def refine(
     matches: Matches | None = None,
     prior_depth: torch.Tensor | None = None,
     device: torch.device | str | None = None,
-    cache_dir: str | Path | None = None,
 ) -> ResDBAResult:
     """Refine the depths and poses of ``V >= 2`` views.
 
     Args:
         images: ``(V, H, W, 3)`` floating colors in [0, 1].
         depth: ``(V, H, W)`` positive camera z-depth.
-        k: ``(V, 3, 3)`` intrinsics in pixels, with integer pixel centers.
+        k: ``(V, 3, 3)`` intrinsics in pixels, with integer pixel centers. The views are
+            taken to share one camera with a centered principal point, whose focal length
+            is solved; otherwise set ``cfg.optimize_intrinsics`` to false.
         world_to_cam: ``(V, 4, 4)`` rigid OpenCV poses. View 0 fixes the gauge.
         cfg: settings; defaults to :class:`ResDBAConfig`.
-        matches: correspondences to use instead of running RoMa v2 on covisible views.
-        prior_depth: ``(V, H, W)`` monocular depth, of any scale, instead of DepthPro.
-        device: where to solve; defaults to the device of ``depth``.
-        cache_dir: where to cache RoMa v2 matches and DepthPro priors.
+        matches: correspondences to use instead of running RoMa v2 on the view graph.
+        prior_depth: ``(V, H, W)`` monocular depth, of any scale, whose edges are used
+            instead of Depth Anything V2's.
+        device: where to solve; defaults to the device of ``depth``. RoMa v2 always runs
+            on CUDA when available.
 
     Returns:
         The refined geometry.
@@ -68,31 +70,60 @@ def refine(
 
     device = torch.device(device or depth.device)
     colors = images.to(device)
-    initial = depth.to(device, torch.float64)
-    cameras = Cameras(k.to(device, torch.float64), world_to_cam.to(device, torch.float64))
+    given = depth.to(device, torch.float64)
+    matrices = k.to(device, torch.float64)
+    if cfg.optimize_intrinsics:
+        matrices = one_camera(matrices, height, width)
+    cameras = Cameras(matrices, world_to_cam.to(device, torch.float64))
 
     if matches is None:
-        pairs = covisible_pairs(initial, cameras, cfg.covis_depth, cfg.covis_min)
-        require(pairs, "no covisible view pairs; check depth scale and poses")
-        matches = match_views(colors, pairs, cfg, RoMaV2Matcher(), cache_dir)
+        matches = match_views(colors, given, cameras, cfg, load_roma())
     require(len(matches) > 0, "there are no correspondences to optimize")
     matches = matches.to(device)
     matches.check_bounds(views, height, width)
-
-    sparse = sparse_bundle_adjust(cameras, initial, matches, cfg)
-    refined = Cameras(cameras.k, sparse.world_to_cam)
-    dense = dense_gauss_newton(colors, refined, initial, matches, cfg)
-
     if prior_depth is None:
-        prior_depth = prior_depths(colors, DepthProPredictor(device), cache_dir)
-    snapped = snap_edges(
-        dense.depth, prior_depth.to(device, torch.float64), radius=cfg.snap_radius, tau=cfg.snap_tau
-    )
+        inverse = relative_inverse_depth(colors.float(), load_depth_anything(device))
+        prior_depth = fit_to_depth(inverse, given)
+    prior = prior_depth.to(device, torch.float64)
 
+    # A blurred edge would tie the knots on its two sides together, so it is snapped first;
+    # the solve moves the surfaces, which needs a second pass.
+    sharp = snap_edges(given, prior, radius=cfg.snap_radius, tau=cfg.snap_tau)
+    solved = bundle_adjust(colors, cameras, sharp, matches, cfg)
+    snapped = snap_edges(solved.depth, prior, radius=cfg.snap_radius, tau=cfg.snap_tau)
     return ResDBAResult(
         depth=snapped.to(depth),
-        world_to_cam=sparse.world_to_cam.to(world_to_cam),
-        depth_stage2=dense.depth.to(depth),
-        energy_stage1=sparse.energy,
-        energy_stage2=dense.energy,
+        k=solved.cameras.k.to(k),
+        world_to_cam=solved.cameras.world_to_cam.to(world_to_cam),
+        depth_unsnapped=solved.depth.to(depth),
+        energy=solved.energy,
     )
+
+
+def one_camera(k: torch.Tensor, height: int, width: int) -> torch.Tensor:
+    """Give every view the median focal lengths of ``k`` and the image center."""
+    shared = k.new_zeros(3, 3)
+    shared[0, 0], shared[1, 1] = k[:, 0, 0].median(), k[:, 1, 1].median()
+    shared[0, 2], shared[1, 2], shared[2, 2] = (width - 1) / 2, (height - 1) / 2, 1
+    return shared.expand_as(k)
+
+
+def match_views(
+    images: torch.Tensor,
+    depth: torch.Tensor,
+    cameras: Cameras,
+    cfg: ResDBAConfig,
+    model: torch.nn.Module,
+) -> Matches:
+    """Match every edge of the sparse view graph in both directions."""
+    matcher = SceneMatcher(
+        model, size=cfg.match_size, stride=cfg.match_stride, batch=cfg.match_batch
+    )
+    descriptors = matcher.encode(images).to(depth.device)
+    pairs = sparse_pairs(
+        covisible_fractions(depth, cameras, cfg.covis_depth),
+        descriptors @ descriptors.mT,
+        neighbors=cfg.neighbors,
+        least=cfg.covis_min,
+    )
+    return consistent_matches(matcher.decode(pairs), tuple(images.shape[1:3]), cfg)

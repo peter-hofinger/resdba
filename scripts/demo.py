@@ -77,7 +77,6 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--ply", type=Path, help="also write the refined point cloud")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    parser.add_argument("--cache-dir", type=Path, default=Path("runs/cache"))
     args = parser.parse_args(argv)
 
     scene = load(args.input)
@@ -85,17 +84,16 @@ def main(argv: list[str] | None = None) -> None:
         **scene,
         cfg=ResDBAConfig.from_yaml(args.config),
         device=args.device,
-        cache_dir=args.cache_dir,
     )
-    refined = {**scene, "depth": result.depth, "world_to_cam": result.world_to_cam}
+    refined = {**scene, "depth": result.depth, "k": result.k, "world_to_cam": result.world_to_cam}
     arrays = {key: value.numpy() for key, value in refined.items()}
-    arrays["depth_stage2"] = result.depth_stage2.numpy()
+    arrays["depth_unsnapped"] = result.depth_unsnapped.numpy()
     write_atomically(args.output, lambda handle: np.savez(handle, **arrays))
     if args.ply:
         write_atomically(args.ply, lambda handle: write_ply(handle, refined))
 
-    for stage, energy in enumerate((result.energy_stage1, result.energy_stage2), start=1):
-        print(f"stage {stage}: E {energy[0]:.4g} -> {energy[-1]:.4g} in {len(energy) - 1} steps")
+    energy = result.energy
+    print(f"E {energy[0]:.4g} -> {energy[-1]:.4g} in {len(energy) - 1} steps")
     print(f"wrote {args.output}")
 
 

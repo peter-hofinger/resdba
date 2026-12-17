@@ -1,84 +1,67 @@
-"""Monocular prior depth from DepthPro, cached per image."""
+"""Sharp monocular depth whose edges the refined depth is snapped onto.
 
-from collections.abc import Mapping
-from functools import cached_property
-from pathlib import Path
-from typing import ClassVar, Protocol
+Depth Anything V2 (Yang et al., NeurIPS 2024) predicts inverse depth up to a scale and a
+shift per image. Both are fitted to the depth being refined, so only the position of the
+edges is taken from the network.
+"""
 
-import numpy as np
+from functools import cache
+
 import torch
+from torch.nn import functional
 
-from resdba.matches import load_or_compute, tensor_digest
-
-MODEL_ID = "apple/DepthPro-hf"
-REVISION = "de816c8ce7168afcb231f96d501d72b869d0beda"
-
-
-class DepthPredictor(Protocol):
-    """A monocular depth model, identified for caching."""
-
-    model_id: str
-    settings: Mapping[str, object]
-
-    def __call__(self, image: torch.Tensor) -> torch.Tensor:
-        """Predict depth ``(H, W)`` for one image ``(H, W, 3)`` in [0, 1]."""
-        ...
+MODEL_ID = "depth-anything/Depth-Anything-V2-Large-hf"
+REVISION = "7581137eff8d4e94f6e796d3baea0e9fa79b22d2"
+MEAN, STD = (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)
+PATCH, SHORT_SIDE = 14, 518  # the network's patch and training size
+OUTLIER = 3.0  # pixels this many median errors off the first fit lie beside edges
 
 
-class DepthProPredictor:
-    """DepthPro in bfloat16, loaded on first use.
+@cache
+def load_depth_anything(device: torch.device) -> torch.nn.Module:
+    """Return Depth Anything V2 Large in bfloat16, loaded once per device.
 
-    The weights are under Apple's AMLR license (non-commercial research use).
+    The weights are under CC BY-NC 4.0 (no commercial use).
     """
+    from transformers import AutoModelForDepthEstimation
 
-    model_id = f"{MODEL_ID}@{REVISION}"
-    settings: ClassVar[dict[str, object]] = {"dtype": "bfloat16", "resize": "bilinear"}
-
-    def __init__(self, device: torch.device | str) -> None:
-        """Remember where to run."""
-        self.device = device
-
-    @cached_property
-    def components(self) -> tuple[object, torch.nn.Module]:
-        """The upstream image processor and model."""
-        from transformers import AutoImageProcessor, DepthProForDepthEstimation
-
-        processor = AutoImageProcessor.from_pretrained(MODEL_ID, revision=REVISION)
-        model = DepthProForDepthEstimation.from_pretrained(
-            MODEL_ID, revision=REVISION, dtype=torch.bfloat16
-        )
-        return processor, model.to(self.device).eval()
-
-    @torch.inference_mode()
-    def __call__(self, image: torch.Tensor) -> torch.Tensor:
-        """Predict depth ``(H, W)``, bilinearly resized to the input size."""
-        processor, model = self.components
-        inputs = processor(
-            images=image.permute(2, 0, 1).float(), return_tensors="pt", do_rescale=False
-        )
-        outputs = model(pixel_values=inputs["pixel_values"].to(self.device, torch.bfloat16))
-        outputs.predicted_depth = outputs.predicted_depth.float()
-        outputs.field_of_view = outputs.field_of_view.float()
-        (result,) = processor.post_process_depth_estimation(
-            outputs, target_sizes=[tuple(image.shape[:2])]
-        )
-        return result["predicted_depth"]
+    model = AutoModelForDepthEstimation.from_pretrained(
+        MODEL_ID, revision=REVISION, dtype=torch.bfloat16
+    )
+    return model.to(device).eval()
 
 
-def prior_depths(
-    images: torch.Tensor, predictor: DepthPredictor, cache_dir: str | Path | None = None
+@torch.inference_mode()
+def relative_inverse_depth(
+    images: torch.Tensor, model: torch.nn.Module, batch: int = 4
 ) -> torch.Tensor:
-    """Prior depth ``(V, H, W)`` for images ``(V, H, W, 3)``, on the CPU."""
-    depths = []
-    for image in images:
-        key = {
-            "model_id": predictor.model_id,
-            "settings": dict(predictor.settings),
-            "image_digest": tensor_digest(image),
-        }
+    """Predict ``(V, H, W)`` for images ``(V, H, W, 3)`` in [0, 1]."""
+    height, width = images.shape[1:3]
+    scale = SHORT_SIDE / min(height, width)
+    size = tuple(round(n * scale / PATCH) * PATCH for n in (height, width))
+    normalized = (images - images.new_tensor(MEAN)) / images.new_tensor(STD)
+    parts = []
+    for part in normalized.permute(0, 3, 1, 2).split(batch):
+        pixels = functional.interpolate(part, size, mode="bicubic", antialias=True)
+        found = model(pixel_values=pixels.to(torch.bfloat16)).predicted_depth.float()
+        parts.append(functional.interpolate(found[:, None], (height, width), mode="bilinear"))
+    return torch.cat(parts)[:, 0]
 
-        def compute(image: torch.Tensor = image) -> dict[str, np.ndarray]:
-            return {"depth": predictor(image).float().cpu().numpy()}
 
-        depths.append(torch.from_numpy(load_or_compute(cache_dir, "prior", key, compute)["depth"]))
-    return torch.stack(depths)
+def fit_to_depth(inverse: torch.Tensor, depth: torch.Tensor) -> torch.Tensor:
+    """Depth ``(V, H, W)`` of an affine-invariant inverse depth, fitted to ``depth`` per view.
+
+    Two rounds of least squares in inverse depth, the second without the first's outliers.
+    """
+    x, y = inverse.flatten(1).double(), 1 / depth.flatten(1).double()
+    weight = torch.ones_like(x)
+    for _ in range(2):
+        total = weight.sum(1, keepdim=True)
+        mean_x, mean_y = ((weight * t).sum(1, keepdim=True) / total for t in (x, y))
+        slope = (weight * (x - mean_x) * (y - mean_y)).sum(1, keepdim=True)
+        slope = slope / (weight * (x - mean_x) ** 2).sum(1, keepdim=True)
+        fit = mean_y + slope * (x - mean_x)
+        error = (fit - y).abs()
+        weight = (error <= OUTLIER * error.median(1, keepdim=True).values).double()
+    nearest_to_zero = 0.5 * y.amin(1, keepdim=True)
+    return (1 / fit.clamp_min(nearest_to_zero)).view_as(depth)

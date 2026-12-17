@@ -1,4 +1,4 @@
-"""Stage 3: two-parameter, scale-invariant inverse-depth plane snapping.
+"""Edge snapping: two-parameter, scale-invariant inverse-depth plane snapping.
 
 Pixels on a depth ramp are moved onto the inverse-depth tangent plane of the
 clean neighbor whose monocular-prior depth is most similar to their own, bounded

@@ -1,19 +1,16 @@
 import pytest
 import torch
+from torch.nn import functional
 
 from resdba.cameras import (
     Cameras,
-    covisibility,
-    covisible_pairs,
     invert_se3,
     lift,
     normalize_pixels,
     pixel_grid,
     project,
-    sample_bilinear,
     se3_exp,
     skew,
-    transform_points,
 )
 
 
@@ -55,10 +52,10 @@ def test_lift_project_identity() -> None:
 
 
 def test_normalized_pixels_sample_integer_centers_exactly() -> None:
-    values = torch.arange(30, dtype=torch.float64).reshape(1, 5, 6)
-    uv = pixel_grid(5, 6, values).reshape(-1, 2)
-    sampled = sample_bilinear(values, normalize_pixels(uv, 5, 6))
-    torch.testing.assert_close(sampled, values.reshape(1, -1), atol=1e-12, rtol=0)
+    values = torch.arange(30, dtype=torch.float64).reshape(1, 1, 5, 6)
+    at = normalize_pixels(pixel_grid(5, 6, values), 5, 6)
+    sampled = functional.grid_sample(values, at[None], align_corners=False)
+    torch.testing.assert_close(sampled, values, atol=1e-12, rtol=0)
 
 
 def mirrored_cameras(offset: float) -> Cameras:
@@ -67,37 +64,6 @@ def mirrored_cameras(offset: float) -> Cameras:
     poses[0, 0, 3] = offset
     poses[1, 0, 3] = -offset
     return Cameras(k.repeat(2, 1, 1), poses)
-
-
-def test_covisibility_is_symmetric_for_a_mirrored_scene() -> None:
-    depth = torch.full((2, 48, 64), 4.0, dtype=torch.float64)
-    fractions = covisibility(depth, mirrored_cameras(0.5), 0.1)
-    assert fractions[0, 1] == fractions[1, 0]
-    # A 1.0 baseline at depth 4 shifts the image by 40 / 4 = 10 of 64 pixels.
-    assert fractions[0, 1] == pytest.approx(54 / 64)
-    assert fractions.diagonal().abs().max() == 0
-
-
-def test_covisibility_thresholds() -> None:
-    depth = torch.full((2, 48, 64), 4.0, dtype=torch.float64)
-    near = mirrored_cameras(0.5)
-    assert covisible_pairs(depth, near, 0.1, 0.1) == [(0, 1), (1, 0)]
-    assert covisible_pairs(depth, near, 0.1, 0.9) == []
-    assert covisible_pairs(depth, mirrored_cameras(3.0), 0.1, 0.1) == []
-
-    inconsistent = depth.clone()
-    inconsistent[1] *= 1.2  # |log 1.2| = 0.18 exceeds the 0.10 depth tolerance.
-    assert covisible_pairs(inconsistent, near, 0.1, 0.1) == []
-    assert covisible_pairs(inconsistent, near, 0.3, 0.1) == [(0, 1), (1, 0)]
-
-
-def test_points_behind_the_camera_are_not_covisible() -> None:
-    cameras = mirrored_cameras(0.5)
-    poses = cameras.world_to_cam.clone()
-    poses[1] = se3_exp(torch.tensor([0.0, torch.pi, 0, 0, 0, 0], dtype=torch.float64))
-    depth = torch.full((2, 48, 64), 4.0, dtype=torch.float64)
-    assert covisibility(depth, Cameras(cameras.k, poses), 0.1).max() == 0
-    assert transform_points(poses[1], torch.tensor([[0.0, 0, 4]], dtype=torch.float64))[0, 2] < 0
 
 
 def test_cameras_reject_invalid_matrices() -> None:

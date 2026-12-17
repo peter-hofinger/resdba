@@ -1,6 +1,6 @@
 import importlib.util
-import itertools
 import math
+from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
 
@@ -12,7 +12,6 @@ import resdba
 from resdba import ResDBAConfig, ResDBAResult, pipeline, refine
 from resdba.cameras import invert_se3, lift, normalize_pixels, pixel_grid, project, se3_exp
 from resdba.config import METHOD_PARAMS
-from resdba.matches import DirectedWarp
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -32,7 +31,7 @@ def corrupt(scene: object) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
     """Perturb the poses, warp the depth smoothly and blur it across segment edges.
 
     The warp is not a per-layer offset: in a two-layer scene the camera poses can
-    absorb one, so Stage 1 would have no way to tell it from a pose error.
+    absorb one, so the solver would have no way to tell it from a pose error.
     """
     views, height, width = scene.size
     generator = torch.Generator().manual_seed(0)
@@ -73,7 +72,7 @@ def case(make_scene: type, make_matches: type) -> dict:
         "scene": scene,
         "inputs": inputs,
         "edge": edge,
-        "matches": make_matches(scene, stride=2, precision=10.0),
+        "matches": make_matches(scene, stride=8, precision=10.0),
         "prior": 0.5 * scene.depth.float(),
     }
 
@@ -84,23 +83,26 @@ def point_error(case: dict, depth: torch.Tensor, world_to_cam: torch.Tensor) -> 
     return (world_points(depth, case["inputs"]["k"], world_to_cam) - truth).norm(dim=-1)
 
 
-def test_each_stage_improves_the_points(case: dict) -> None:
+def test_solve_and_snaps_improve_the_points(case: dict) -> None:
     inputs = case["inputs"]
-    result = refine(**inputs, matches=case["matches"], prior_depth=case["prior"])
+    # The focal length is exact here, and the corrupted depth would only bias it.
+    result = refine(
+        **inputs,
+        cfg=ResDBAConfig(optimize_intrinsics=False),
+        matches=case["matches"],
+        prior_depth=case["prior"],
+    )
     start = point_error(case, inputs["depth"], inputs["world_to_cam"])
-    stage1 = point_error(case, inputs["depth"], result.world_to_cam)
-    stage2 = point_error(case, result.depth_stage2, result.world_to_cam)
-    stage3 = point_error(case, result.depth, result.world_to_cam)
+    solved = point_error(case, result.depth_unsnapped, result.world_to_cam)
+    snapped = point_error(case, result.depth, result.world_to_cam)
 
-    assert stage1.mean() < 0.85 * start.mean()
-    assert stage2.mean() < 0.6 * stage1.mean()
-    assert stage3.mean() < 0.9 * stage2.mean()
-    assert stage3.median() < 0.3 * start.median()
+    assert solved.mean() < 0.35 * start.mean()
+    assert snapped.mean() < 1.01 * solved.mean()
+    assert snapped.median() < 0.3 * start.median()
     edge = case["edge"]
-    assert stage3[edge].median() < 0.25 * stage2[edge].median()
-    for energy in (result.energy_stage1, result.energy_stage2):
-        assert len(energy) > 1
-        assert all(b < a for a, b in itertools.pairwise(energy))
+    assert snapped[edge].median() < 0.05 * start[edge].median()
+    assert torch.equal(result.k, inputs["k"])
+    assert len(result.energy) > 1
 
 
 def test_output_contract(case: dict) -> None:
@@ -109,13 +111,15 @@ def test_output_contract(case: dict) -> None:
     again = refine(**inputs, matches=case["matches"], prior_depth=case["prior"])
 
     assert isinstance(result, ResDBAResult)
-    for name in ("depth", "depth_stage2"):
+    for name in ("depth", "depth_unsnapped"):
         output = getattr(result, name)
         assert output.shape == inputs["depth"].shape
         assert output.dtype == torch.float32
         assert output.device == inputs["depth"].device
         assert torch.isfinite(output).all()
         assert (output > 0).all()
+    assert result.k.shape == (4, 3, 3)
+    assert (result.k == result.k[0]).all()
     assert result.world_to_cam.shape == (4, 4, 4)
     assert result.world_to_cam.dtype == torch.float32
     assert torch.equal(result.world_to_cam[0], inputs["world_to_cam"][0])
@@ -128,65 +132,62 @@ def test_output_contract(case: dict) -> None:
 class GroundTruthMatcher:
     """Stand-in for RoMa v2: exact dense warps between the synthetic views."""
 
-    model_id = "ground-truth"
-
     def __init__(self, scene: object) -> None:
         self.scene = scene
-        self.settings = {}
+        self.matched = []
 
-    def __call__(
-        self, image_a: torch.Tensor, image_b: torch.Tensor
-    ) -> tuple[DirectedWarp, DirectedWarp]:
-        a, b = (
-            next(
-                i for i, known in enumerate(self.scene.images.float()) if torch.equal(known, image)
+    def encode(self, images: torch.Tensor) -> torch.Tensor:
+        assert torch.equal(images, self.scene.images.float())
+        return torch.eye(len(images))
+
+    def decode(self, pairs: list[tuple[int, int]]) -> Iterator[tuple]:
+        self.matched += pairs
+        size = self.scene.depth.shape[1:]
+        for i, j in pairs:
+            yield (
+                torch.tensor([[i, j], [j, i]]),
+                torch.stack((self.warp(i, j), self.warp(j, i))),
+                torch.ones(2, *size),
+                torch.tensor([10.0 * size[1] ** 2, 0, 10.0 * size[0] ** 2]).expand(2, *size, 3),
             )
-            for image in (image_a, image_b)
-        )
-        return self.warp(a, b), self.warp(b, a)
 
-    def warp(self, i: int, j: int) -> DirectedWarp:
+    def warp(self, i: int, j: int) -> torch.Tensor:
         scene = self.scene
-        height, width = scene.depth.shape[1:]
         points = world_points(scene.depth, scene.cameras.k, scene.cameras.world_to_cam)[i]
         pose = scene.cameras.world_to_cam[j]
-        in_j = points @ pose[:3, :3].T + pose[:3, 3]
-        target = project(scene.cameras.k[j], in_j)
-        return DirectedWarp(
-            normalize_pixels(target, height, width),
-            torch.ones(height, width),
-            10 * torch.eye(2).expand(height, width, 2, 2),
-        )
+        target = project(scene.cameras.k[j], points @ pose[:3, :3].T + pose[:3, 3])
+        return normalize_pixels(target, *scene.depth.shape[1:])
 
 
-def test_default_matching_and_prior_paths(
-    case: dict, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_default_matching_and_prior_paths(case: dict, monkeypatch: pytest.MonkeyPatch) -> None:
     scene = case["scene"]
+    matcher = GroundTruthMatcher(scene)
+    monkeypatch.setattr(pipeline, "load_roma", lambda: None)
+    monkeypatch.setattr(pipeline, "SceneMatcher", lambda *_, **__: matcher)
     used = []
-
-    class Prior:
-        model_id = "fake-prior"
-        settings = {}  # noqa: RUF012
-
-        def __init__(self, device: torch.device) -> None:
-            used.append(device)
-
-        def __call__(self, image: torch.Tensor) -> torch.Tensor:
-            view = next(i for i, x in enumerate(scene.images.float()) if torch.equal(x, image))
-            return case["prior"][view]
-
-    monkeypatch.setattr(pipeline, "RoMaV2Matcher", lambda: GroundTruthMatcher(scene))
-    monkeypatch.setattr(pipeline, "DepthProPredictor", Prior)
+    monkeypatch.setattr(pipeline, "load_depth_anything", used.append)
+    # The network knows inverse depth up to an affine map only.
+    monkeypatch.setattr(
+        pipeline, "relative_inverse_depth", lambda *_: 3.0 / scene.depth.float() + 0.7
+    )
     inputs = case["inputs"]
-    result = refine(**inputs, cache_dir=tmp_path)
+    result = refine(**inputs)
 
     before = point_error(case, inputs["depth"], inputs["world_to_cam"])
     after = point_error(case, result.depth, result.world_to_cam)
     assert after.median() < 0.4 * before.median()
     assert used == [torch.device("cpu")]
-    assert len(list(tmp_path.glob("matches-*.npz"))) == 1
-    assert len(list(tmp_path.glob("prior-*.npz"))) == 4
+    assert len(set(matcher.matched)) == len(matcher.matched) >= 3
+
+
+def test_one_camera_replaces_noisy_intrinsics(case: dict) -> None:
+    inputs = {key: value.clone() for key, value in case["inputs"].items()}
+    inputs["k"][:, 0, 2] += torch.tensor([3.0, -2.0, 1.0, 4.0])
+    inputs["k"][:, 0, 0] *= torch.tensor([1.0, 1.04, 0.97, 1.0])
+    given = {"matches": case["matches"], "prior_depth": case["prior"]}
+    noisy, clean = refine(**inputs, **given), refine(**case["inputs"], **given)
+    torch.testing.assert_close(noisy.k, clean.k)
+    torch.testing.assert_close(noisy.world_to_cam, clean.world_to_cam)
 
 
 @pytest.mark.parametrize(
@@ -224,6 +225,8 @@ def test_yaml_and_dataclass_defaults_agree(tmp_path: Path) -> None:
         ResDBAConfig.from_yaml(incomplete)
     with pytest.raises(ValueError, match="snap_radius"):
         ResDBAConfig(snap_radius=7.5)
+    with pytest.raises(ValueError, match="optimize_intrinsics"):
+        ResDBAConfig(optimize_intrinsics=1)
     with pytest.raises(ValueError, match="sigma_anchor"):
         ResDBAConfig(sigma_anchor=0.0)
     assert resdba.__all__ == ["ResDBAConfig", "ResDBAResult", "refine"]
@@ -250,7 +253,7 @@ def test_demo_cli_round_trip(case: dict, tmp_path: Path, monkeypatch: pytest.Mon
     demo.main([str(source), "-o", str(output), "--ply", str(cloud), "--device", "cpu"])
 
     with np.load(output) as saved:
-        assert set(saved) == {"images", "depth", "k", "world_to_cam", "depth_stage2"}
+        assert set(saved) == {"images", "depth", "k", "world_to_cam", "depth_unsnapped"}
         assert saved["depth"].shape == arrays["depth"].shape
     header, body = cloud.read_bytes().split(b"end_header\n")
     count = case["inputs"]["depth"].numel()

@@ -1,7 +1,7 @@
 # ResDBA
 
 ## Architecture
-- `resdba/` is a pure library. No backbone, no dataset, no I/O beyond config and caches.
+- `resdba/` is a pure library. No backbone, no dataset, no I/O beyond config.
 - `scripts/` holds CLIs and adapters. Adapters bend to the library, never the reverse.
 - `main` is always publishable SOTA. Experiments live elsewhere.
 
@@ -20,8 +20,7 @@
 - Ablate to delete: a part that does not pay for itself goes, flag and all.
 - Report no number you did not measure.
 
-## Crash-Safe & Cached
-- Cache keys hash the model, settings and inputs.
+## Crash-Safe
 - Write a temp sibling, then `Path.replace`. Never a half-written file.
 - Same inputs, same outputs.
 
